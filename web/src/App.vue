@@ -108,13 +108,22 @@ async function connectUsb() {
   if (!serialSupported.value || connecting.value) return
   connecting.value = true; problem.value = ''
   try {
-    serialPort = await navigator.serial.requestPort()
+    const selectedPort = await navigator.serial.requestPort()
+    if (selectedPort.getInfo().usbVendorId === undefined) {
+      throw new Error('Dit is geen USB-poort. Kies de poort met cu.usbmodem in de naam.')
+    }
+    serialPort = selectedPort
     await serialPort.open({ baudRate: 115200 })
     pending = ''; decoder = new TextDecoder()
     deviceName.value = 'USB Serial'; connectionType.value = 'usb'; connected.value = true
     usbReadTask = readUsb()
   } catch (error) {
-    if (error.name !== 'NotFoundError') problem.value = 'USB verbinden mislukt: ' + error.message
+    if (error.name !== 'NotFoundError') {
+      const portBusy = /failed to open serial port/i.test(error.message || '')
+      problem.value = portBusy
+        ? 'USB-poort kan niet worden geopend. Sluit de Arduino seriële monitor en andere programma’s die de poort gebruiken; kies daarna opnieuw cu.usbmodem.'
+        : 'USB verbinden mislukt: ' + error.message
+    }
     serialPort = undefined
   } finally { connecting.value = false }
 }
