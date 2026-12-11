@@ -456,6 +456,9 @@ footer {
   color:#fff;
   min-height:48px
 }
+.login-form label:not(.remember-option) { display:grid; gap:6px; width:100%; color:#b8c5d0; font-size:13px }
+.login-form .remember-option { display:flex; align-items:center; gap:8px; width:100%; font-size:13px; color:#b8c5d0 }
+.login-form .remember-option input { flex:none; min-width:0; min-height:0; width:17px; height:17px; padding:0 }
 .login-form span {
   color:#bce5d2
 }

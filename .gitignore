@@ -1,3 +1,4 @@
-mazeyar_iot_beamer_screen/secret.h
+mazeyar_iot_beamer_screen/wifi_config.local.h
+mazeyar_iot_beamer_screen/build/
 .env
 .env.*

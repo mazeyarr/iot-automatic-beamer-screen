@@ -1,30 +1,29 @@
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue'
-import { Bluetooth, BluetoothConnected, ChevronDown, ChevronUp, CircleStop, RotateCcw, Activity, Radio, MonitorUp, ShieldAlert, Unplug, Save, Settings2, Wrench } from 'lucide-vue-next'
+import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
+import { Wifi, ChevronDown, ChevronUp, CircleStop, RotateCcw, Activity, Radio, MonitorUp, ShieldAlert, Unplug, Save, Settings2, Wrench } from 'lucide-vue-next'
 import Button from './components/ui/Button.vue'
 import BeamerScreen from './components/BeamerScreen.vue'
-import { serviceId, serialId, fieldsFromLine, numberField, createSecureFrame } from './beamerProtocol.js'
+import { fieldsFromLine, numberField } from './beamerProtocol.js'
 
 // Apparaatstatus en configuratie komen uitsluitend uit BEAMER|1| regels.
 const connected = ref(false), connecting = ref(false), busy = ref(false)
 const deviceName = ref('Geen apparaat'), currentState = ref('Onbekend'), lastResult = ref('Nog geen status ontvangen.')
-const problem = ref(''), notificationAvailable = ref(false)
-const password = ref(''), unlocked = ref(false)
+const problem = ref('')
+const username = ref(''), password = ref(''), remember = ref(false)
+let sessionToken = sessionStorage.getItem('beamerSession') || localStorage.getItem('beamerSession') || ''
+const otaCode = ref(''), otaError = ref(''), otaLoading = ref(false)
 const magnetCount = ref(5), travelDegrees = ref(360), travelPulses = ref(5), travelMode = ref('degrees'), targetPulses = ref(0), position = ref(0)
-const positionKnown = ref(false)
+const positionKnown = ref(false), magnetDiagnostic = ref(false), hallActive = ref(false), limitState = ref('INVALID')
 const magnetCalibrated = ref(false), magnetPeriod = ref(0), magnetWidth = ref(0), magnetGap = ref(0)
-let encryptionKey = null
-let device, characteristic, listener, pending = '', decoder = new TextDecoder()
-let serialPort, serialReader
-let usbReadTask
-const connectionType = ref(''), stateReceived = ref(false)
-const supported = computed(() => typeof navigator !== 'undefined' && !!navigator.bluetooth)
-const serialSupported = computed(() => typeof navigator !== 'undefined' && !!navigator.serial)
-const liveAvailable = computed(() => connectionType.value === 'usb' || notificationAvailable.value)
+// Lokale formulierinvoer blijft staan tot de ESP32 het opslaan bevestigt.
+const magnetCountEdited = ref(false), travelEdited = ref(false)
+let pollTimer, polling = false, commandGeneration = 0
+const stateReceived = ref(false)
+const liveAvailable = computed(() => connected.value)
 const atZero = computed(() => currentState.value === 'READY')
 const stateLabels = {
   UNINITIALIZED: 'Nulpositie nog onbekend', HOMING: 'Nulpositie zoeken', RELEASING_SWITCH: 'Eindschakelaar vrijgeven',
-  READY: 'Gereed op nulpositie', EXTENDING: 'Scherm rolt uit', EXTENDED: 'Volledig uitgerold',
+  READY: 'Gereed op nulpositie', PAUSED: 'Gestopt op tussenpositie', EXTENDING: 'Scherm rolt uit', EXTENDED: 'Volledig uitgerold',
   RETRACTING: 'Scherm rolt op', MAGNET_CALIBRATING: 'Magneetkalibratie loopt',
   ERROR_NO_HALL_PULSE: 'Geen Hall-puls', ERROR_MOVE_TIMEOUT: 'Beweging duurde te lang',
   ERROR_LIMIT_WIRING: 'Eindschakelaarbedrading ongeldig', ERROR_HOME_PULSES: 'Te veel pulsen tijdens nulzoeken',
@@ -36,7 +35,7 @@ const stateLabel = computed(() => {
   return currentState.value.startsWith('ERROR_') ? 'Fout: ' + label : label
 })
 
-// Regels kunnen in willekeurige BLE- of USB-fragmenten aankomen.
+// De ESP32 geeft bij elke aanvraag complete BEAMER-regels terug.
 function handleLine(line) {
   if (line.startsWith('BEAMER|1|STATE|')) {
     const fields = fieldsFromLine(line)
@@ -44,158 +43,138 @@ function handleLine(line) {
     stateReceived.value = true
     position.value = numberField(fields, 'position', position.value)
     positionKnown.value = fields.position_known === '1'
-    magnetCount.value = numberField(fields, 'magnets', magnetCount.value)
-    travelMode.value = fields.travel_mode || 'degrees'
-    if (travelMode.value === 'degrees') travelDegrees.value = numberField(fields, 'travel_degrees', travelDegrees.value)
-    travelPulses.value = numberField(fields, 'travel_pulses', travelPulses.value)
+    magnetDiagnostic.value = fields.magnet_diagnostic === '1'
+    hallActive.value = fields.hall_active === '1'
+    limitState.value = fields.limit || 'INVALID'
+    if (!magnetCountEdited.value) magnetCount.value = numberField(fields, 'magnets', magnetCount.value)
+    if (!travelEdited.value) {
+      travelMode.value = fields.travel_mode || 'degrees'
+      if (travelMode.value === 'degrees') travelDegrees.value = numberField(fields, 'travel_degrees', travelDegrees.value)
+      travelPulses.value = numberField(fields, 'travel_pulses', travelPulses.value)
+    }
     targetPulses.value = numberField(fields, 'target_pulses', targetPulses.value)
     magnetCalibrated.value = fields.magnet_calibrated === '1'
     magnetPeriod.value = numberField(fields, 'magnet_period_ms', magnetPeriod.value)
     magnetWidth.value = numberField(fields, 'magnet_width_ms', magnetWidth.value)
     magnetGap.value = numberField(fields, 'magnet_gap_ms', magnetGap.value)
-    lastResult.value = fields.event === 'query' ? 'Actuele status bijgewerkt.' : stateLabel.value
+    if (currentState.value === 'MAGNET_CALIBRATING') {
+      lastResult.value = `Magneet ${fields.magnets_seen || 0} van ${magnetCount.value} gemeten.`
+    } else if (fields.event !== 'query') lastResult.value = stateLabel.value
   } else if (line.startsWith('BEAMER|1|ACK|')) {
     lastResult.value = 'Opdracht ' + (fieldsFromLine(line).command || '') + ' is geaccepteerd.'
   } else if (line.startsWith('BEAMER|1|NACK|')) {
     const fields = fieldsFromLine(line)
     lastResult.value = 'Opdracht niet uitgevoerd (' + (fields.reason || 'onbekende reden') + ').'
-  } else if (line.startsWith('BEAMER|1|CALIBRATION|')) {
-    const fields = fieldsFromLine(line)
-    lastResult.value = fields.phase === 'saved' ? 'Magneetkalibratie opgeslagen; nulpositie wordt opnieuw gezocht.' :
-      fields.phase === 'magnet' ? `Magneet ${fields.magnets_seen} van ${fields.magnets_required} gemeten.` : 'Magneetkalibratie loopt.'
   } else if (line.startsWith('BEAMER|1|DIAGNOSTIC|')) {
     lastResult.value = 'Retourkanaal ontvangen.'
   }
 }
-function receiveBytes(value) {
-  pending += decoder.decode(value, { stream: true })
-  const lines = pending.split(/\r?\n/); pending = lines.pop().slice(-1024)
-  for (const line of lines) if (line.trim()) handleLine(line.trim())
+function handleResponse(body) {
+  for (const line of body.split(/\r?\n/)) if (line.startsWith('BEAMER|1|')) handleLine(line.trim())
 }
-function handleData(event) {
-  const value = event.target.value
-  receiveBytes(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+async function request(path, options = {}) {
+  const headers = new Headers(options.headers || {})
+  if (sessionToken) headers.set('Authorization', 'Bearer ' + sessionToken)
+  const response = await fetch(path, { ...options, headers, signal: AbortSignal.timeout(path === '/api/login' ? 20000 : 3000) })
+  const body = await response.text()
+  if (!response.ok) {
+    const error = new Error(`HTTP ${response.status}: ${body.trim()}`)
+    error.status = response.status
+    throw error
+  }
+  return body
 }
-function disconnected() {
-  lock(); connected.value = false; characteristic = undefined; notificationAvailable.value = false
-  connectionType.value = ''; stateReceived.value = false; positionKnown.value = false; currentState.value = 'Onbekend'
-  lastResult.value = 'Verbinding verbroken.'
-}
-// Web Bluetooth ontvangt live regels alleen als DFB1 notificaties accepteert.
-async function connect(knownDevice = null, showAll = false) {
-  if (!supported.value || connecting.value) return
-  problem.value = ''; connecting.value = true
+async function refreshState() {
+  if (!connected.value || busy.value || polling) return
+  polling = true
+  const generation = commandGeneration
   try {
-    device = knownDevice || await navigator.bluetooth.requestDevice(showAll ? { acceptAllDevices: true, optionalServices: [serviceId] } : { filters: [{ namePrefix: 'Bioscoop' }], optionalServices: [serviceId] })
-    device.addEventListener('gattserverdisconnected', disconnected)
-    const server = await device.gatt.connect()
-    const service = await server.getPrimaryService(serviceId)
-    characteristic = await service.getCharacteristic(serialId)
-    deviceName.value = device.name || 'Bluno'; connected.value = true; connectionType.value = 'ble'; pending = ''; decoder = new TextDecoder()
-    const props = characteristic.properties
-    if (props.notify || props.indicate) {
-      listener = handleData; characteristic.addEventListener('characteristicvaluechanged', listener)
-      try { await characteristic.startNotifications(); notificationAvailable.value = true }
-      catch (error) { problem.value = 'BLE-ontvangst niet beschikbaar (' + (error.message || error.name) + '). Gebruik USB Serial voor live status.' }
-    } else problem.value = 'DFB1 biedt geen BLE-statusmeldingen. Gebruik USB Serial voor live status.'
-  } catch (error) {
-    if (device?.gatt?.connected) device.gatt.disconnect()
-    if (error.name !== 'NotFoundError') problem.value = 'Verbinden mislukt: ' + error.message
-  } finally { connecting.value = false }
+    const response = await request('/api/state')
+    if (generation === commandGeneration) handleResponse(response)
+  }
+  catch (error) { problem.value = 'Wifi-verbinding verloren: ' + error.message; disconnect() }
+  finally { polling = false }
 }
-// USB Serial geeft dezelfde regels door zonder het defecte BLE-notificatiepad.
-async function connectUsb() {
-  if (!serialSupported.value || connecting.value) return
+async function connect() {
+  if (connecting.value) return
   connecting.value = true; problem.value = ''
   try {
-    const selectedPort = await navigator.serial.requestPort()
-    if (selectedPort.getInfo().usbVendorId === undefined) {
-      throw new Error('Dit is geen USB-poort. Kies de poort met cu.usbmodem in de naam.')
+    if (!sessionToken) {
+      const body = new URLSearchParams({ username: username.value, password: password.value, remember: remember.value ? '1' : '0' })
+      sessionToken = (await request('/api/login', { method: 'POST', headers: { 'X-Beamer-UI': '1' }, body })).trim()
+      password.value = ''
+      ;(remember.value ? localStorage : sessionStorage).setItem('beamerSession', sessionToken)
     }
-    serialPort = selectedPort
-    await serialPort.open({ baudRate: 115200 })
-    pending = ''; decoder = new TextDecoder()
-    deviceName.value = 'USB Serial'; connectionType.value = 'usb'; connected.value = true
-    usbReadTask = readUsb()
+    stateReceived.value = false
+    handleResponse(await request('/api/state'))
+    if (!stateReceived.value) throw new Error('Geen geldig statusantwoord van de ESP32.')
+    deviceName.value = location.host
+    connected.value = true
+    lastResult.value = 'Actuele status ontvangen.'
+    pollTimer = setInterval(refreshState, 1000)
   } catch (error) {
-    if (error.name !== 'NotFoundError') {
-      const portBusy = /failed to open serial port/i.test(error.message || '')
-      problem.value = portBusy
-        ? 'USB-poort kan niet worden geopend. Sluit de Arduino seriële monitor en andere programma’s die de poort gebruiken; kies daarna opnieuw cu.usbmodem.'
-        : 'USB verbinden mislukt: ' + error.message
-    }
-    serialPort = undefined
-  } finally { connecting.value = false }
+    if (error.status === 401 && sessionToken) clearSession()
+    problem.value = 'Verbinden mislukt: ' + error.message
+  }
+  finally { connecting.value = false }
 }
-async function readUsb() {
+function clearSession() {
+  sessionToken = ''
+  sessionStorage.removeItem('beamerSession')
+  localStorage.removeItem('beamerSession')
+}
+async function logout() {
+  if (!sessionToken) { disconnect(); return }
   try {
-    while (serialPort?.readable) {
-      serialReader = serialPort.readable.getReader()
-      try {
-        while (true) {
-          const { value, done } = await serialReader.read()
-          if (done) break
-          receiveBytes(value)
-        }
-      } finally { serialReader.releaseLock(); serialReader = undefined }
-    }
+    await request('/api/logout', { method: 'POST', headers: { 'X-Beamer-UI': '1' } })
+    clearSession()
+    disconnect()
   } catch (error) {
-    if (connectionType.value === 'usb') problem.value = 'USB-ontvangst gestopt: ' + error.message
+    if (error.status === 401) { clearSession(); disconnect() }
+    else problem.value = 'Uitloggen mislukt: ' + error.message
+  }
+}
+function disconnect() {
+  clearInterval(pollTimer)
+  connected.value = false
+  otaCode.value = ''
+  otaError.value = ''
+  stateReceived.value = false
+  positionKnown.value = false
+  magnetDiagnostic.value = false
+  magnetCountEdited.value = false
+  travelEdited.value = false
+  commandGeneration++
+  currentState.value = 'Onbekend'
+  lastResult.value = 'Verbinding verbroken.'
+}
+async function showOtaCode() {
+  if (!connected.value || otaLoading.value) return
+  otaLoading.value = true
+  otaError.value = ''
+  try {
+    const code = await request('/api/ota-code', { method: 'POST', headers: { 'X-Beamer-UI': '1' }, cache: 'no-store' })
+    if (connected.value) otaCode.value = code.trim()
+  } catch (error) {
+    otaError.value = 'OTA-code ophalen mislukt: ' + error.message
   } finally {
-    if (connectionType.value === 'usb') {
-      const failedPort = serialPort
-      serialPort = undefined
-      disconnected()
-      if (failedPort) await failedPort.close().catch(() => {})
-    }
+    otaLoading.value = false
   }
 }
-async function disconnect() {
-  if (characteristic && listener) characteristic.removeEventListener('characteristicvaluechanged', listener)
-  const port = serialPort
-  serialPort = undefined
-  device?.gatt?.disconnect(); if (connected.value) disconnected()
-  if (serialReader) await serialReader.cancel().catch(() => {})
-  if (usbReadTask) await usbReadTask
-  usbReadTask = undefined
-  if (port) {
-    try { await port.close() } catch (_) { /* Poort is mogelijk al gesloten. */ }
-  }
-}
-async function unlock() {
-  if (!connected.value || busy.value) return
-  if (password.value.length < 16) { problem.value = 'Gebruik een wachtwoord van minimaal 16 tekens.'; return }
-  busy.value = true; problem.value = ''
-  try {
-    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password.value), 'PBKDF2', false, ['deriveKey'])
-    encryptionKey = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode('bioscoopscherm-mazeyar-v1'), iterations: 310000 }, material, { name: 'AES-GCM', length: 128 }, false, ['encrypt'])
-    unlocked.value = true; lastResult.value = 'Bediening geopend. Vraag de actuele status op.'
-  } catch (error) { encryptionKey = null; problem.value = 'Bediening openen mislukt: ' + error.message }
-  finally { password.value = ''; busy.value = false }
-  if (unlocked.value && liveAvailable.value) send('q', 'Status opvragen')
-}
-function lock() { encryptionKey = null; unlocked.value = false; password.value = '' }
 async function send(command, label, value = null) {
-  if (!connected.value || busy.value || !encryptionKey) return
-  busy.value = true; problem.value = ''
+  if (!connected.value || busy.value) return
+  busy.value = true; problem.value = ''; commandGeneration++
   try {
-    const bytes = await createSecureFrame(encryptionKey, command, value)
-    const sendingResult = label + ' wordt verzonden…'
-    lastResult.value = sendingResult
-    if (connectionType.value === 'usb') {
-      const writer = serialPort.writable.getWriter()
-      try { await writer.write(bytes) } finally { writer.releaseLock() }
-    } else {
-      for (let index = 0; index < bytes.length; index += 16) {
-        const chunk = bytes.slice(index, index + 16)
-        if (characteristic.properties.write && characteristic.writeValueWithResponse) await characteristic.writeValueWithResponse(chunk)
-        else if (characteristic.properties.writeWithoutResponse && characteristic.writeValueWithoutResponse) await characteristic.writeValueWithoutResponse(chunk)
-        else throw new Error('De karakteristiek ondersteunt geen schrijven.')
-        await new Promise(resolve => setTimeout(resolve, 40))
-      }
-    }
-    if (lastResult.value === sendingResult) lastResult.value = label + (liveAvailable.value ? ' verzonden; wacht op bevestiging.' : ' verzonden; bevestiging niet beschikbaar via BLE.')
-  } catch (error) { problem.value = 'Versturen mislukt: ' + error.message }
+    const body = new URLSearchParams({ command })
+    if (value !== null) body.set('value', String(value))
+    const reply = await request('/api/command', { method: 'POST', headers: { 'X-Beamer-UI': '1' }, body })
+    const accepted = reply.split(/\r?\n/).some(line =>
+      line.startsWith('BEAMER|1|ACK|') && fieldsFromLine(line).command === command
+    )
+    if (accepted && command === 'm') magnetCountEdited.value = false
+    if (accepted && (command === 'd' || command === 't')) travelEdited.value = false
+    handleResponse(reply)
+  } catch (error) { problem.value = label + ' mislukt: ' + error.message }
   finally { busy.value = false }
 }
 function saveMagnetCount() {
@@ -214,6 +193,7 @@ function saveTravelPulses() {
   send('t', 'Hall-pulsdoel opslaan', value)
 }
 onBeforeUnmount(disconnect)
+onMounted(() => { if (sessionToken) connect() })
 </script>
 
 <template>
@@ -255,7 +235,7 @@ onBeforeUnmount(disconnect)
             bediening.
           </h1>
           <p>
-            De Beetle bewaakt de mechaniek. De schermanimatie volgt ontvangen positiegegevens; zonder retourkanaal toont ze een voorbeeld.
+            De ESP32 bewaakt de mechaniek. De schermanimatie volgt de actuele positie via wifi.
           </p>
         </div>
         <BeamerScreen :state="currentState" :position="position" :target="targetPulses" :live="liveAvailable && stateReceived" :position-known="positionKnown" />
@@ -271,39 +251,7 @@ onBeforeUnmount(disconnect)
           </p>
         </div>
       </div>
-      <div v-if="!supported" class="notice warn">
-        <Bluetooth :size="20"/>
-        <div>
-          <strong>
-            Bluetooth niet beschikbaar
-          </strong>
-          <p>
-            Gebruik een browser met Web Bluetooth, zoals Chrome op desktop, of een geschikte iOS-extensie.
-          </p>
-        </div>
-      </div>
-      <div v-if="problem" class="notice error" role="alert">
-        {{ problem }}
-      </div>
-      <section v-if="connected && !unlocked" class="card access-card">
-        <div>
-          <span class="kicker">
-            BEVEILIGDE TOEGANG
-          </span>
-          <h2>
-            Bediening openen
-          </h2>
-          <p class="card-copy">
-            Voer het apparaatwachtwoord in. Alle opdrachten, inclusief kalibratie en statusopvragen, worden versleuteld verzonden.
-          </p>
-        </div>
-        <form @submit.prevent="unlock" class="login-form">
-          <input v-model="password" type="password" autocomplete="current-password" minlength="16" placeholder="Wachtwoord" aria-label="Wachtwoord" required/>
-          <Button type="submit" :disabled="busy">
-            Open bediening
-          </Button>
-        </form>
-      </section>
+      <div v-if="problem" class="notice error" role="alert">{{ problem }}</div>
       <div class="grid control-grid">
         <section class="card connection">
           <div class="section-heading">
@@ -316,7 +264,7 @@ onBeforeUnmount(disconnect)
               </h2>
             </div>
             <div class="icon-box">
-              <Bluetooth :size="20" />
+              <Wifi :size="20" />
             </div>
           </div>
           <div class="device">
@@ -328,31 +276,26 @@ onBeforeUnmount(disconnect)
                 Bioscoopscherm
               </strong>
               <span>
-                {{ connected ? (connectionType === 'usb' ? 'USB: ' : 'Bluetooth: ') + deviceName : 'Klaar om te verbinden' }}
+                {{ connected ? 'Wifi: ' + deviceName : 'Klaar om te verbinden' }}
               </span>
             </div>
             <span :class="['dot', { online: connected }]">
             </span>
           </div>
-          <Button v-if="!connected" class="full" :disabled="!supported || connecting" @click="connect(null, false)">
-            <BluetoothConnected :size="17"/>
-            {{ connecting ? 'Verbinden…' : 'Verbind via Bluetooth' }}
+          <form v-if="!connected" class="login-form" @submit.prevent="connect">
+            <label>Gebruikersnaam<input v-model="username" autocomplete="username" maxlength="32" :required="!sessionToken" /></label>
+            <label>Wachtwoord<input v-model="password" type="password" autocomplete="current-password" maxlength="64" :required="!sessionToken" /></label>
+            <label class="remember-option"><input v-model="remember" type="checkbox" /> Onthoud mij op deze browser</label>
+            <Button type="submit" class="full" :disabled="connecting">
+              <Wifi :size="17"/> {{ connecting ? 'Verbinden…' : 'Inloggen en verbinden' }}
+            </Button>
+          </form>
+          <Button v-else variant="secondary" class="full" @click="logout">
+            <Unplug :size="17"/> Uitloggen
           </Button>
-          <Button v-if="!connected" variant="secondary" class="full" :disabled="!serialSupported || connecting" @click="connectUsb">
-            Verbind via USB Serial
-          </Button>
-          <Button v-if="connected" variant="secondary" class="full" @click="disconnect">
-            <Unplug :size="17"/>
-            Verbinding verbreken
-          </Button>
-          <Button v-if="!connected" variant="ghost" class="full" :disabled="!supported || connecting" @click="connect(null, true)">
-            Ander apparaat kiezen
-          </Button>
-          <p v-if="connected" class="hint">
-            {{ liveAvailable ? 'Live retourkanaal beschikbaar.' : 'BLE-commando’s werken; live status is niet beschikbaar. Gebruik USB Serial.' }}
-          </p>
+          <p v-if="connected" class="hint">Live status via wifi beschikbaar.</p>
         </section>
-        <section v-if="unlocked" class="card status-card">
+        <section v-if="connected" class="card status-card">
           <div class="section-heading">
             <div>
               <span class="kicker">
@@ -387,11 +330,11 @@ onBeforeUnmount(disconnect)
               </dd>
             </div>
           </dl>
-          <Button variant="ghost" :disabled="busy || !liveAvailable" @click="send('q', 'Status opvragen')">
+          <Button variant="ghost" :disabled="busy" @click="send('q', 'Status opvragen')">
             Status vernieuwen
           </Button>
         </section>
-        <section v-if="unlocked" class="card controls functional-card">
+        <section v-if="connected" class="card controls functional-card">
           <div class="section-heading">
             <div>
               <span class="kicker">
@@ -432,7 +375,7 @@ onBeforeUnmount(disconnect)
             </Button>
           </div>
         </section>
-        <section v-if="unlocked" class="card calibration-card">
+        <section v-if="connected" class="card calibration-card">
           <div class="section-heading">
             <div>
               <span class="kicker">
@@ -447,7 +390,7 @@ onBeforeUnmount(disconnect)
             </div>
           </div>
           <p class="card-copy">
-            Wijzig instellingen op nulpositie. De Beetle bewaart ze in EEPROM.
+            Wijzig instellingen op nulpositie. De ESP32 bewaart ze in flashgeheugen.
           </p>
           <div class="calibration-step">
             <strong>
@@ -455,7 +398,7 @@ onBeforeUnmount(disconnect)
             </strong>
             <label>
               Aantal magneten per omwenteling
-              <input v-model.number="magnetCount" type="number" min="2" max="32" :disabled="busy || !atZero"/>
+              <input v-model.number="magnetCount" @input="magnetCountEdited = true" type="number" min="2" max="32" :disabled="busy || !atZero"/>
             </label>
             <Button variant="secondary" :disabled="busy || !atZero" @click="saveMagnetCount">
               <Save :size="16"/>
@@ -466,7 +409,7 @@ onBeforeUnmount(disconnect)
               Magneetkalibratie starten
             </Button>
             <p>
-              Vanaf de fysieke nulpositie meet de Beetle {{ magnetCount || 5 }} nieuwe magneetpulsen, de afstand en de signaalbreedte. Daarna zoekt hij opnieuw nul.
+              Vanaf de fysieke nulpositie meet de ESP32 {{ magnetCount || 5 }} nieuwe magneetpulsen, de afstand en de signaalbreedte. Daarna zoekt hij opnieuw nul.
             </p>
           </div>
           <div class="calibration-step">
@@ -478,18 +421,18 @@ onBeforeUnmount(disconnect)
                 Kies de eenheid
               </legend>
               <label>
-                <input v-model="travelMode" type="radio" value="degrees">
+                <input v-model="travelMode" @change="travelEdited = true" type="radio" value="degrees">
                 Totale aantal graden
               </label>
               <label>
-                <input v-model="travelMode" type="radio" value="pulses">
+                <input v-model="travelMode" @change="travelEdited = true" type="radio" value="pulses">
                 Aantal getelde magneten
               </label>
             </fieldset>
             <template v-if="travelMode === 'degrees'">
               <label>
                 Uitrolhoek in graden
-                <input v-model.number="travelDegrees" type="number" min="1" max="3600" :disabled="busy || !atZero"/>
+                <input v-model.number="travelDegrees" @input="travelEdited = true" type="number" min="1" max="3600" :disabled="busy || !atZero"/>
               </label>
               <Button variant="secondary" :disabled="busy || !atZero" @click="saveTravelDegrees">
                 <Save :size="16"/>
@@ -499,13 +442,14 @@ onBeforeUnmount(disconnect)
             <template v-else>
               <label>
                 Aantal Hall-pulsen
-                <input v-model.number="travelPulses" type="number" min="1" max="320" :disabled="busy || !atZero"/>
+                <input v-model.number="travelPulses" @input="travelEdited = true" type="number" min="1" max="320" :disabled="busy || !atZero"/>
               </label>
               <Button variant="secondary" :disabled="busy || !atZero" @click="saveTravelPulses">
                 <Save :size="16"/>
                 Pulsen opslaan
               </Button>
             </template>
+            <p v-if="travelEdited" class="hint">Je keuze is nog niet opgeslagen.</p>
             <p v-if="travelMode === 'degrees'">
               Bij {{ magnetCount || 5 }} magneten geeft {{ travelDegrees || 360 }}° een doel van {{ Math.max(1, Math.round((magnetCount || 5) * (travelDegrees || 360) / 360)) }} Hall-pulsen.
             </p>
@@ -514,11 +458,24 @@ onBeforeUnmount(disconnect)
             </p>
           </div>
           <p v-if="!atZero" class="calibration-warning">
-            Zoek eerst de nulpositie om instellingen te wijzigen. Magneetkalibratie kan direct starten; de Beetle zoekt dan zelf nul.
+            Zoek eerst de nulpositie om instellingen te wijzigen. Magneetkalibratie kan direct starten; de ESP32 zoekt dan zelf nul.
           </p>
         </section>
       </div>
-      <section v-if="unlocked" class="debug-section">
+      <section v-if="connected" class="debug-section">
+        <details>
+          <summary><MonitorUp :size="16"/> Firmware bijwerken via wifi</summary>
+          <div class="debug-content">
+            <p>Gebruik deze code bij het uploaden via de netwerkpoort in Arduino IDE. De code is beschikbaar na wifi-installatie en zodra de motor stilstaat.</p>
+            <p>Je moet ingelogd zijn om deze code op te halen. Gebruik een vertrouwd netwerk: de verbinding is niet versleuteld.</p>
+            <Button v-if="!otaCode" variant="secondary" :disabled="otaLoading" @click="showOtaCode">{{ otaLoading ? 'Ophalen…' : 'Toon OTA-code' }}</Button>
+            <template v-else>
+              <p><strong>OTA-code:</strong> <code>{{ otaCode }}</code></p>
+              <Button variant="ghost" @click="otaCode = ''">Code verbergen</Button>
+            </template>
+            <p v-if="otaError" class="hint" role="alert">{{ otaError }}</p>
+          </div>
+        </details>
         <details>
           <summary>
             <Wrench :size="16"/>
@@ -528,6 +485,15 @@ onBeforeUnmount(disconnect)
             <p>
               Deze tests zijn bewust gescheiden van de normale schermbediening. Ze veranderen geen blijvende mechanische configuratie.
             </p>
+            <div class="secondary-actions">
+              <Button variant="secondary" :disabled="busy" @click="send(magnetDiagnostic ? 'z' : 'a', 'Magneetdiagnostiek')">
+                Magneetdiagnostiek {{ magnetDiagnostic ? 'uitzetten' : 'aanzetten' }}
+              </Button>
+              <Button variant="secondary" :disabled="busy || !magnetDiagnostic || limitState === 'INVALID'" @click="send('+', 'Langzaam uitrollen')">+ Uitrollen</Button>
+              <Button variant="secondary" :disabled="busy || !magnetDiagnostic || limitState !== 'RELEASED'" @click="send('-', 'Langzaam oprollen')">− Oprollen</Button>
+            </div>
+            <p v-if="magnetDiagnostic" class="hint">Per klik een korte beweging van maximaal 250 ms. De blauwe led brandt zolang de Hall-sensor een magneet ziet. Na uitschakelen is opnieuw nulzoeken nodig.</p>
+            <p v-if="magnetDiagnostic" class="hint">Hall: {{ hallActive ? 'magneet gedetecteerd' : 'geen magneet' }} · Eindschakelaar: {{ limitState === 'PRESSED' ? 'ingedrukt' : limitState === 'RELEASED' ? 'vrij' : 'ongeldig' }}</p>
             <div class="secondary-actions">
               <Button variant="ghost" :disabled="busy" @click="send('p', 'Retourtest')">
                 Test retourkanaal
